@@ -11,6 +11,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.modeling_flash_attention_utils import FlashAttentionKwargs
 from transformers.processing_utils import Unpack
 from transformers import AutoProcessor
+from transformers.utils import logging as hf_logging
 from einops import rearrange
 from qwen_vl_utils import process_vision_info
 import PIL
@@ -27,6 +28,8 @@ from safetensors.torch import load_file
 import tensorflow as tf
 import dlimp as dl
 import PIL.Image as Image
+
+logger = hf_logging.get_logger(__name__)
 
 T = TypeVar("T", bound="VLAWithExpert")
 

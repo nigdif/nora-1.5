@@ -1,0 +1,8 @@
+wandb/
+
+tea_debug.log
+
+.codex
+
+__pycache__/
+*.pyc

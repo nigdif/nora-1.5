@@ -33,12 +33,75 @@ from typing import Sequence,runtime_checkable,Protocol
 import dataclasses
 
 set_seed(42)
-## MODIFY THESE BASE ON YOUR LEROBOT DATASET
-REMAP_KEY = {
-    "state": "observation_state",
-    "image": "observation.images.scene",
-    "task":"task",
 
+
+def get_env_str(name: str, default: str) -> str:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return value
+
+
+def get_env_optional_str(name: str) -> Optional[str]:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return None
+    return value
+
+
+def get_env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return int(value)
+
+
+def get_env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    if value is None or value == "":
+        return default
+    return float(value)
+
+
+def is_local_hf_source(path_or_id: str) -> bool:
+    return os.path.isdir(path_or_id)
+
+
+_DEFAULT_LOCAL_DATASET = (
+    "/mnt/nas/linyumin/datasets/lerobot/desk_basket_place/basket_place_merged_v3"
+)
+
+
+def resolve_lerobot_root(data_root_dir: str) -> tuple[str, Optional[Path]]:
+    """Hub repo id vs local folder: local must pass root= so offline training does not call HF API."""
+    expanded = os.path.expanduser(data_root_dir)
+    p = Path(expanded).resolve()
+    if p.is_dir() and (p / "meta" / "info.json").is_file():
+        return p.name, p
+    return expanded, None
+
+
+def stats_with_canonical_action(stats: dict) -> dict:
+    """LeRobot aggregate stats may key the action vector as 'actions'; Normalize expects 'action'."""
+    out = dict(stats)
+    if "action" in out:
+        return out
+    if "actions" in out:
+        out["action"] = out["actions"]
+        return out
+    raise KeyError(
+        "Dataset stats have no 'action' or 'actions' key. Check meta/stats and REMAP_KEY['action']."
+    )
+
+
+## MODIFY THESE BASE ON YOUR LEROBOT DATASET
+# Default matches desk_basket_place / basket_place_merged_v3 (see train.sh NORA_DATA_ROOT_DIR).
+# LeRobot v3 parquets often use column "actions"; training code expects canonical "action".
+REMAP_KEY = {
+    "state": "state",
+    "image": "top_head",
+    "task": "task",
+    "action": "actions",
 }
 
 
@@ -69,17 +132,21 @@ class DeltaActions(DataTransformFn):
     # See `make_bool_mask` for more details.
     mask: Sequence[bool] | None
 
-    def __call__(self, data) :
-        if "action" not in data or self.mask is None:
+    def __call__(self, data):
+        if self.mask is None:
             return data
-
-        state, actions = data[REMAP_KEY['state']], data['action'] ## You might need modify key here depending on your state/action 
+        src_action = REMAP_KEY.get("action", "action")
+        if src_action not in data:
+            return data
+        data = dict(data)
+        if "action" not in data:
+            data["action"] = np.asarray(data[src_action])
+        state = data[REMAP_KEY["state"]]
+        actions = np.asarray(data["action"])
         mask = np.asarray(self.mask)
         dims = mask.shape[-1]
-        #print(dims)
         actions[..., :dims] -= np.expand_dims(np.where(mask, state[..., :dims], 0), axis=-2)
         data["action"] = actions
-
         return data
     
 transform = DeltaActions(mask=[True,True,True,True,True,True,False])
@@ -92,20 +159,27 @@ transform = DeltaActions(mask=[True,True,True,True,True,True,False])
 class TrainingConfig:
     def __init__(
         self,
-        per_device_batch_size: int = 24,
-        learning_rate: float = 8e-5,
-        gradient_accumulation_steps: int = 1,
-        num_warmup_steps: int = 1000,
-        max_train_steps: int = 10000,
-        output_dir: str = './checkpoints',
-        resume_from_checkpoint: str = '',
-        load_model_weights: Optional[str] = None,
-        data_root_dir: str = 'hungchiayu/lerobot_multi_task_1104',
-        wandb_project_name: str = "Nora-1.5 Lerobot",
-        checkpoint_save_frequency: int = 2000,
-        logging_frequency: int = 50,
+        per_device_batch_size: int = get_env_int("NORA_PER_DEVICE_BATCH_SIZE", 8),
+        learning_rate: float = get_env_float("NORA_LEARNING_RATE", 2e-5),
+        gradient_accumulation_steps: int = get_env_int("NORA_GRADIENT_ACCUMULATION_STEPS", 2),
+        num_warmup_steps: int = get_env_int("NORA_NUM_WARMUP_STEPS", 1000),
+        max_train_steps: int = get_env_int("NORA_MAX_TRAIN_STEPS", 10000),
+        output_dir: str = get_env_str(
+            "NORA_OUTPUT_DIR",
+            "./checkpoints",
+        ),
+        resume_from_checkpoint: str = get_env_str("NORA_RESUME_FROM_CHECKPOINT", ""),
+        load_model_weights: Optional[str] = get_env_optional_str("NORA_LOAD_MODEL_WEIGHTS"),
+        data_root_dir: str = get_env_str("NORA_DATA_ROOT_DIR", _DEFAULT_LOCAL_DATASET),
+        wandb_project_name: str = get_env_str(
+            "NORA_WANDB_PROJECT",
+            "Nora-1.5 Lerobot",
+        ),
+        checkpoint_save_frequency: int = get_env_int("NORA_CHECKPOINT_SAVE_FREQUENCY", 2000),
+        logging_frequency: int = get_env_int("NORA_LOGGING_FREQUENCY", 50),
         delta_transform: bool = True,
-        gradient_clipping: Optional[float] = 1.0, # Add gradient clipping option
+        gradient_clipping: Optional[float] = get_env_float("NORA_GRADIENT_CLIPPING", 1.0),
+        num_workers: int = get_env_int("NORA_NUM_WORKERS", 8),
     ):
         self.per_device_batch_size = per_device_batch_size
         self.learning_rate = learning_rate
@@ -121,20 +195,18 @@ class TrainingConfig:
         self.checkpoint_save_frequency = checkpoint_save_frequency
         self.logging_frequency = logging_frequency
         self.gradient_clipping = gradient_clipping
+        self.num_workers = num_workers
 
 # --- 2. Data Loading and Preprocessing ---
-def load_and_prepare_dataset(config: TrainingConfig, processor: AutoProcessor): 
-    """Loads and prepares the Lerobot dataset."""
-    
-    
-    metadata = LeRobotDatasetMetadata(config.data_root_dir)
-    
-    path = config.data_root_dir
+def load_and_prepare_dataset(config: TrainingConfig, processor: AutoProcessor):
+    """Loads and prepares the Lerobot dataset (local path or Hub repo id)."""
+    repo_id, root = resolve_lerobot_root(config.data_root_dir)
+    metadata = LeRobotDatasetMetadata(repo_id, root=root)
     delta_timestamps = {
-        "action": [t / metadata.fps for t in range(5)], ## action horizon of 5
+        "action": [t / metadata.fps for t in range(5)],  # action horizon of 5
     }
-    ds = LeRobotDataset(path,delta_timestamps=delta_timestamps)
-    return ds,metadata
+    ds = LeRobotDataset(repo_id, root=root, delta_timestamps=delta_timestamps)
+    return ds, metadata
 
 def map_fast_token_to_vlm_action(tokens: List[str]) -> str:
     """Maps fast action tokens to the VLM action format.
@@ -272,18 +344,34 @@ def collate_fn(examples,processor,fast_tokenizer,normalizer):
         return batch_input
 
 # --- 3. Model Initialization ---
-def load_model_and_processor( accelerator: Accelerator):
-    """Loads the model and processor."""
-    processor = AutoProcessor.from_pretrained('declare-lab/nora')
-    processor.tokenizer.padding_side = 'left'
-    
-    model = VLAWithExpert.from_pretrained('declare-lab/nora-1.5')
+def load_model_and_processor(accelerator: Accelerator):
+    """Loads the model and processor (paths from NORA_* env, see train.sh)."""
+    model_id = get_env_str("NORA_MODEL_PATH", "declare-lab/nora-1.5")
+    vlm_id = get_env_str("NORA_VLM_PATH", "declare-lab/nora-long")
+    processor_id = get_env_str("NORA_PROCESSOR_PATH", "declare-lab/nora")
+    fast_id = get_env_str("NORA_FAST_TOKENIZER_PATH", "physical-intelligence/fast")
+    force_local = os.environ.get("NORA_FORCE_LOCAL", "").lower() in ("1", "true", "yes")
+    local_only = force_local or is_local_hf_source(model_id)
+
+    processor = AutoProcessor.from_pretrained(
+        processor_id,
+        local_files_only=local_only or is_local_hf_source(processor_id),
+    )
+    processor.tokenizer.padding_side = "left"
+
+    model = VLAWithExpert.from_pretrained(
+        model_id,
+        local_files_only=local_only,
+        vlm_model_id=vlm_id,
+        processor_id=processor_id,
+        fast_tokenizer_id=fast_id,
+    )
     fast_tokenizer = AutoProcessor.from_pretrained(
-            "physical-intelligence/fast", trust_remote_code=True
-        )
+        fast_id,
+        trust_remote_code=True,
+        local_files_only=local_only or is_local_hf_source(fast_id),
+    )
     accelerator.print("Pretrained weights loaded.")
-
-
 
     return model, processor, fast_tokenizer
 
@@ -293,7 +381,7 @@ def train(config: TrainingConfig):
     
     from accelerate import DistributedDataParallelKwargs
 
-    ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+    ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=False)
     accelerator = Accelerator(gradient_accumulation_steps=config.gradient_accumulation_steps,kwargs_handlers=[ddp_kwargs])
     accelerator.dataloader_config.dispatch_batches =  False
     logger.info(accelerator.state, main_process_only=False)
@@ -308,13 +396,12 @@ def train(config: TrainingConfig):
     # Load and prepare dataset
     with accelerator.main_process_first():
         train_dataset,metadata = load_and_prepare_dataset(config, processor)
-        
-        stats = metadata.stats
-       
-        
+
+        stats = stats_with_canonical_action(metadata.stats)
+
         features = {
-                    'action': PolicyFeature(shape=stats['action']['mean'].shape, type='action'),
-                }
+            "action": PolicyFeature(shape=stats["action"]["mean"].shape, type="action"),
+        }
         norm_map = {
             'action': NormalizationMode.MIN_MAX,
         }
@@ -332,11 +419,16 @@ def train(config: TrainingConfig):
                 with open(stats_file_path,'r') as f:
                     new_stats = json.load(f)['norm_stats']
                 
-        except:
-            raise ValueError("Normalization stats norm_stats.json not found. Please run compute_norm_stats.py first.")
-            
-        stats['action']['min'] = np.array(new_stats['action']['q01'])
-        stats['action']['max'] = np.array(new_stats['action']['q99'])
+        except Exception:
+            raise ValueError(
+                "Normalization stats norm_stats.json not found. Please run compute_norm_stats.py first."
+            ) from None
+
+        ns = new_stats.get("action") or new_stats.get("actions")
+        if ns is None:
+            raise KeyError("norm_stats.json missing 'action' (or 'actions') under norm_stats")
+        stats["action"]["min"] = np.array(ns["q01"])
+        stats["action"]["max"] = np.array(ns["q99"])
         normalizer = Normalize(features, norm_map, stats)
 
     # Create DataLoader
@@ -345,7 +437,7 @@ def train(config: TrainingConfig):
         batch_size=config.per_device_batch_size,
         collate_fn=lambda examples: collate_fn(examples, processor,fast_tokenizer,normalizer),
         pin_memory=True,
-        num_workers=32,
+        num_workers=config.num_workers,
         shuffle=True,
     )
 

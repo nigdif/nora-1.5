@@ -7,10 +7,12 @@ transformers==4.54.1
 qwen_vl_utils
 torchvision==0.21.0
 accelerate==1.10.0
+bitsandbytes
 wandb
 scipy
 pillow
 safetensors
+peft
 lerobot==0.3.3
 numpydantic
 numpy==1.26.4

@@ -34,6 +34,17 @@ class DataTransformFn(Protocol):
         Returns:
             The transformed data. Could be the input `data` that was modified in place, or a new data structure.
         """
+
+
+ACTION_DIM_INDICES = [0, 1, 2, 3, 4, 5, 6]
+STATE_DIM_INDICES = [0, 1, 2, 3, 4, 5, 6]
+
+
+def select_dims(values, indices: Sequence[int]) -> np.ndarray:
+    array = np.asarray(values)
+    return np.take(array, indices, axis=-1)
+
+
 @dataclasses.dataclass(frozen=True)
 class DeltaActions(DataTransformFn):
     """Repacks absolute actions into delta action space."""
@@ -47,7 +58,9 @@ class DeltaActions(DataTransformFn):
         if "action" not in data or self.mask is None:
             return data
 
-        state, actions = data[REMAP_KEY['state']], data["action"]
+        state = select_dims(data[REMAP_KEY['state']], STATE_DIM_INDICES)
+        actions = select_dims(data["action"], ACTION_DIM_INDICES)
+
         mask = np.asarray(self.mask)
         dims = mask.shape[-1]
         #print(dims)
@@ -55,8 +68,12 @@ class DeltaActions(DataTransformFn):
         data["action"] = actions
 
         return data
+
+REMAP_KEY = {
+    "state": "state",
+}
     
-transform = DeltaActions(mask=[True,True,True,True,True,True,False])
+transform = DeltaActions(mask=[True, True, True, True, True, True, False])
 
 def main(lerobot_dataset_path, delta_transform=True):
     metadata = LeRobotDatasetMetadata(lerobot_dataset_path)
@@ -67,12 +84,22 @@ def main(lerobot_dataset_path, delta_transform=True):
     }
 
     ds = LeRobotDataset(lerobot_dataset_path,delta_timestamps=delta_timestamps)
+    if "action" not in ds.hf_dataset.column_names and "actions" in ds.hf_dataset.column_names:
+        print("Renaming dataset column 'actions' -> 'action' for NORA compatibility")
+        ds.hf_dataset = ds.hf_dataset.rename_column("actions", "action")
+    # Some LeRobot v3 datasets store image columns as dicts like {"bytes": ..., "path": ...}.
+    # The default hf->torch transform tries to tensorize them and crashes before we can access
+    # the numeric action/state fields needed for norm stats. Drop image columns up front.
+    image_columns = list(ds.meta.image_keys)
+    if image_columns:
+        print(f"Dropping image columns for stats computation: {image_columns}")
+        ds.hf_dataset = ds.hf_dataset.remove_columns(image_columns)
     keys = [ "action"]
     stats = {key: normalize.RunningStats() for key in keys}
     data_loader = DataLoader(
         ds,
         batch_size=32,
-        num_workers=32,
+        num_workers=min(8, os.cpu_count() or 1),
         shuffle=True,
     )
     #num_batches = len(data_loader)//32
