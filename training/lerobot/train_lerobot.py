@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import io
 from pathlib import Path
 
 import sys
@@ -10,6 +11,8 @@ from typing import List, Dict, Any, Callable, Optional
 
 import torch
 from torch.utils.data import Dataset, DataLoader
+from PIL import Image as PILImage
+from torchvision.transforms import ToTensor
 
 from accelerate import Accelerator
 from accelerate.logging import get_logger
@@ -79,6 +82,23 @@ def resolve_lerobot_root(data_root_dir: str) -> tuple[str, Optional[Path]]:
     if p.is_dir() and (p / "meta" / "info.json").is_file():
         return p.name, p
     return expanded, None
+
+
+def safe_hf_transform_to_torch(items_dict: dict):
+    """LeRobot-compatible transform that skips dict values (e.g. image {'bytes','path'})."""
+    to_tensor = ToTensor()
+    for key in items_dict:
+        first_item = items_dict[key][0]
+        if isinstance(first_item, PILImage.Image):
+            items_dict[key] = [to_tensor(img) for img in items_dict[key]]
+        elif first_item is None:
+            pass
+        elif isinstance(first_item, dict):
+            # Keep nested dict objects as-is; resize_image() handles image dicts.
+            pass
+        else:
+            items_dict[key] = [x if isinstance(x, str) else torch.tensor(x) for x in items_dict[key]]
+    return items_dict
 
 
 def stats_with_canonical_action(stats: dict) -> dict:
@@ -206,6 +226,39 @@ def load_and_prepare_dataset(config: TrainingConfig, processor: AutoProcessor):
         "action": [t / metadata.fps for t in range(5)],  # action horizon of 5
     }
     ds = LeRobotDataset(repo_id, root=root, delta_timestamps=delta_timestamps)
+    # Keep only fields used by this trainer. This avoids LeRobot's generic
+    # hf_transform_to_torch trying to tensorize nested dict columns.
+    src_action_key = REMAP_KEY.get("action", "action")
+    keep_cols = {
+        REMAP_KEY["state"],
+        REMAP_KEY["image"],
+        src_action_key,
+        "action",
+        # Required internally by LeRobotDataset.__getitem__
+        "episode_index",
+        "timestamp",
+        "task_index",
+    }
+    drop_cols = [c for c in ds.hf_dataset.column_names if c not in keep_cols]
+    if drop_cols:
+        logger.info(f"Dropping unused dataset columns: {drop_cols}")
+        ds.hf_dataset = ds.hf_dataset.remove_columns(drop_cols)
+
+    # Canonicalize action column name expected by the training code.
+    cols_after_drop = set(ds.hf_dataset.column_names)
+    if "action" not in cols_after_drop:
+        if src_action_key in cols_after_drop:
+            logger.info(f"Renaming dataset column '{src_action_key}' -> 'action'")
+            ds.hf_dataset = ds.hf_dataset.rename_column(src_action_key, "action")
+        else:
+            raise KeyError(
+                f"Dataset missing action column: expected 'action' or '{src_action_key}'. "
+                f"Available columns: {sorted(cols_after_drop)}"
+            )
+    # Use a safe transform: keep dict values unchanged but tensorize numeric fields
+    # (episode_index/timestamp/task_index) that LeRobot __getitem__ expects.
+    ds.hf_dataset.set_transform(safe_hf_transform_to_torch)
+
     return ds, metadata
 
 def map_fast_token_to_vlm_action(tokens: List[str]) -> str:
@@ -221,22 +274,35 @@ def normalize_action(example,normalizer):
     return example
 
    
-import tensorflow as tf
 from PIL import Image
-import dlimp as dl
 
 
 ## IMPORTANT. THIS IS THE IMAGE RESIZING FUNCTION FOR PRETRAINING.
 def resize_image(image1):
+    # LeRobot v3 image cell in parquet can be {"bytes": ..., "path": ...}.
+    if isinstance(image1, dict):
+        if image1.get("bytes") is not None:
+            return Image.open(io.BytesIO(image1["bytes"])).convert("RGB").resize((224, 224))
+        if image1.get("path"):
+            return Image.open(image1["path"]).convert("RGB").resize((224, 224))
+        raise ValueError("Unsupported image dict: expected 'bytes' or 'path'")
 
+    if isinstance(image1, Image.Image):
+        return image1.convert("RGB").resize((224, 224))
 
-    
-    image1 = tf.cast(image1*255, dtype=tf.uint8)
-    image1 = image1.numpy().transpose(1,2,0)
-    image1 = dl.transforms.resize_image(image1, size=(224,224))
+    if torch.is_tensor(image1):
+        arr = image1.detach().cpu().numpy()
+    else:
+        arr = np.asarray(image1)
 
-    image1 = Image.fromarray(image1.numpy())
-    return image1
+    if arr.ndim == 3 and arr.shape[0] in (1, 3):
+        arr = np.transpose(arr, (1, 2, 0))
+    if arr.dtype != np.uint8:
+        if np.max(arr) <= 1.0:
+            arr = (arr * 255.0).clip(0, 255).astype(np.uint8)
+        else:
+            arr = arr.clip(0, 255).astype(np.uint8)
+    return Image.fromarray(arr).convert("RGB").resize((224, 224))
 
 def process_example(example: Dict[str, Any], fast_tokenizer: AutoProcessor) -> Dict[str, Any]:
     """Processes a single example from the dataset."""
