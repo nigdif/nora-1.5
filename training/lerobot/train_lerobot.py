@@ -143,6 +143,20 @@ class DataTransformFn(Protocol):
         Returns:
             The transformed data. Could be the input `data` that was modified in place, or a new data structure.
         """
+
+
+ACTION_DIM_INDICES = [0, 1, 2, 3, 4, 5, 6]
+STATE_DIM_INDICES = [0, 1, 2, 3, 4, 5, 6]
+
+
+def select_dims(values, indices: Sequence[int]) -> np.ndarray:
+    if torch.is_tensor(values):
+        index = torch.as_tensor(indices, device=values.device, dtype=torch.long)
+        return torch.index_select(values, dim=-1, index=index)
+    array = np.asarray(values)
+    return np.take(array, indices, axis=-1)
+
+
 @dataclasses.dataclass(frozen=True)
 class DeltaActions(DataTransformFn):
     """Repacks absolute actions into delta action space."""
@@ -156,13 +170,16 @@ class DeltaActions(DataTransformFn):
         if self.mask is None:
             return data
         src_action = REMAP_KEY.get("action", "action")
-        if src_action not in data:
-            return data
         data = dict(data)
-        if "action" not in data:
-            data["action"] = np.asarray(data[src_action])
-        state = data[REMAP_KEY["state"]]
-        actions = np.asarray(data["action"])
+        if "action" in data:
+            action_values = data["action"]
+        elif src_action in data:
+            action_values = data[src_action]
+            data["action"] = action_values
+        else:
+            return data
+        state = select_dims(data[REMAP_KEY["state"]], STATE_DIM_INDICES)
+        actions = select_dims(action_values, ACTION_DIM_INDICES)
         mask = np.asarray(self.mask)
         dims = mask.shape[-1]
         actions[..., :dims] -= np.expand_dims(np.where(mask, state[..., :dims], 0), axis=-2)
@@ -268,8 +285,9 @@ def map_fast_token_to_vlm_action(tokens: List[str]) -> str:
     return ''.join([f"<robot_action_{token}>" for token in tokens])
 
 def normalize_action(example,normalizer):
-    #normalized_action = torch.cat((normalizer(example)['action'][:,:-1],1-example['action'][:,-1:]),dim=1)
-    normalized_action = torch.cat((normalizer(example)['action'][:,:-1],example['action'][:,-1:]),dim=1) ## normalize all action except last dim (grippler dim)
+    # Normalize all action dims except the last gripper dimension.
+    normalized = normalizer(example)["action"]
+    normalized_action = torch.cat((normalized[..., :-1], example["action"][..., -1:]), dim=-1)
     example['action'] = normalized_action
     return example
 
@@ -357,10 +375,7 @@ def process_example(example: Dict[str, Any], fast_tokenizer: AutoProcessor) -> D
     return messages
 
 def collate_fn(examples,processor,fast_tokenizer,normalizer):
-        for example in examples:
-            example = transform(example)
-            example = normalize_action(example,normalizer)
-
+        examples = [normalize_action(transform(example), normalizer) for example in examples]
         messages = [process_example(example,fast_tokenizer) for example in examples]
 
         text = processor.apply_chat_template(
@@ -549,9 +564,18 @@ def train(config: TrainingConfig):
     completed_steps = 0
     progress_bar = tqdm(range(max_train_steps), disable=not accelerator.is_local_main_process)
     total_loss = 0.0
+    logged_first_batch = False
    
     while completed_steps < max_train_steps:
         for batch in train_dataloader:
+            if not logged_first_batch:
+                batch_shapes = {
+                    key: tuple(value.shape)
+                    for key, value in batch.items()
+                    if torch.is_tensor(value)
+                }
+                logger.info(f"First batch tensor shapes: {batch_shapes}")
+                logged_first_batch = True
             with accelerator.accumulate(model):
                 optimizer.zero_grad()
 
